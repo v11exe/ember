@@ -56,8 +56,12 @@ the technical build for troubleshooting.
 
 For each subsequent release the bump command increments both numbers.
 Use `--bump 1.1.0` in place of `--bump` to choose a specific higher Ember
-version. With the prepared source current and the build stopped, run the
-following from the Ember repository for the next release.
+version. Ember's Windows build timestamp stays tied to the pinned Chromium
+revision. A release version bump therefore keeps the linker commands for
+build tools such as Protobuf stable, so their generated headers can be
+reused. The browser and installer still link when their inputs change.
+With the prepared source current and the build stopped, run the following
+from the Ember repository for the next release.
 
 ```powershell
 npm run chromium:release -- --bump --work-root C:/src/ember-chromium

@@ -77,3 +77,4 @@ ember/0076-ember-remote-updates.patch
 ember/0077-ember-windows-release-version.patch
 ember/0078-ember-product-version.patch
 ember/0079-ember-history-shortcut.patch
+ember/0080-ember-stable-windows-link-timestamp.patch

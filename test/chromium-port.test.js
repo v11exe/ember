@@ -122,6 +122,7 @@ test('the Ember patch series is ordered, local, and complete', () => {
     'ember/0077-ember-windows-release-version.patch',
     'ember/0078-ember-product-version.patch',
     'ember/0079-ember-history-shortcut.patch',
+    'ember/0080-ember-stable-windows-link-timestamp.patch',
   ]);
   for (const entry of entries) {
     assert.equal(fs.existsSync(path.join(port.PATCHES_ROOT, ...entry.split('/'))), true);
