@@ -1,0 +1,819 @@
+diff --git a/chrome/browser/resources/settings/about_page/about_page.html.ts b/chrome/browser/resources/settings/about_page/about_page.html.ts
+--- a/chrome/browser/resources/settings/about_page/about_page.html.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.html.ts
+@@ -101,6 +101,25 @@
+       start-icon="${this.managedByIcon_}" label="$i18n{managementPage}"
+       role-description="$i18n{subpageArrowRoleDescription}"
+       ?hidden="${!this.isManaged_}"></cr-link-row>
++<if expr="is_win and not _google_chrome">
++  <div class="cr-row two-line">
++    <div class="flex cr-padded-text">
++      <div>Ember updates</div>
++      <div class="secondary" role="status">${this.emberUpdateMessage_()}</div>
++    </div>
++    <cr-button id="emberInstallUpdate"
++        ?hidden="${!this.emberUpdateAvailable_()}"
++        @click="${this.onEmberUpdateClick_}">
++      Install update
++    </cr-button>
++    <cr-button id="emberCheckUpdate"
++        ?hidden="${this.emberUpdateAvailable_() || this.showRelaunch_}"
++        ?disabled="${this.emberUpdateBusy_()}"
++        @click="${this.onEmberCheckClick_}">
++      Check for updates
++    </cr-button>
++  </div>
++</if>
+ </settings-section>
+ 
+ <settings-section>
+diff --git a/chrome/browser/resources/settings/about_page/about_page.ts b/chrome/browser/resources/settings/about_page/about_page.ts
+--- a/chrome/browser/resources/settings/about_page/about_page.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.ts
+@@ -224,6 +224,29 @@
+   protected onHelpClick_() {
+     this.aboutBrowserProxy_.openHelpPage();
+   }
++
++  // <if expr="is_win and not _google_chrome">
++  protected emberUpdateMessage_(): string {
++    return this.currentUpdateStatusEvent_?.message ?? '';
++  }
++
++  protected emberUpdateBusy_(): boolean {
++    return this.checkStatus_(UpdateStatus.CHECKING) ||
++        this.checkStatus_(UpdateStatus.UPDATING);
++  }
++
++  protected emberUpdateAvailable_(): boolean {
++    return this.checkStatus_(UpdateStatus.EMBER_UPDATE_AVAILABLE);
++  }
++
++  protected onEmberCheckClick_() {
++    this.aboutBrowserProxy_.refreshUpdateStatus();
++  }
++
++  protected onEmberUpdateClick_() {
++    chrome.send('installEmberUpdate');
++  }
++  // </if>
+ 
+   protected onRelaunchClick_() {
+     this.performRestart(RestartType.RELAUNCH);
+diff --git a/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts b/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
+--- a/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
++++ b/chrome/browser/resources/settings/about_page/about_page_browser_proxy.ts
+@@ -23,6 +23,7 @@
+   DISABLED = 'disabled',
+   DISABLED_BY_ADMIN = 'disabled_by_admin',
+   NEED_PERMISSION_TO_UPDATE = 'need_permission_to_update',
++  EMBER_UPDATE_AVAILABLE = 'ember_update_available',
+ }
+ 
+ // <if expr="_google_chrome and is_macosx">
+diff --git a/chrome/browser/ui/webui/help/BUILD.gn b/chrome/browser/ui/webui/help/BUILD.gn
+--- a/chrome/browser/ui/webui/help/BUILD.gn
++++ b/chrome/browser/ui/webui/help/BUILD.gn
+@@ -62,7 +62,8 @@
+         "//ui/gfx",
+       ]
+     } else {
+-      sources = [ "version_updater_basic.cc" ]
++      sources = [ "version_updater_ember_win.cc" ]
++      deps += [ "//content/public/browser" ]
+     }
+   }
+ 
+diff --git a/chrome/browser/ui/webui/help/version_updater.h b/chrome/browser/ui/webui/help/version_updater.h
+--- a/chrome/browser/ui/webui/help/version_updater.h
++++ b/chrome/browser/ui/webui/help/version_updater.h
+@@ -40,7 +40,8 @@
+     DISABLED,
+     DISABLED_BY_ADMIN,
+     UPDATE_TO_ROLLBACK_VERSION_DISALLOWED,
+-    DEFERRED
++    DEFERRED,
++    EMBER_UPDATE_AVAILABLE,
+   };
+ 
+   // Promotion state (Mac-only).
+@@ -100,6 +101,10 @@
+   virtual void CheckForUpdate(StatusCallback status_callback,
+                               PromoteCallback promote_callback) = 0;
+ 
++#if BUILDFLAG(IS_WIN)
++  virtual void InstallEmberUpdate() {}
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+   // Make updates available for all users.
+   virtual void PromoteUpdater() = 0;
+diff --git a/chrome/browser/ui/webui/help/version_updater_ember_win.cc b/chrome/browser/ui/webui/help/version_updater_ember_win.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/webui/help/version_updater_ember_win.cc
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "chrome/browser/ui/webui/help/version_updater.h"
++#include "chrome/browser/upgrade_detector/ember_update_service.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/web_contents.h"
++
++namespace {
++
++using UpdateStatus = ember::UpdateService::Status;
++
++class VersionUpdaterEmber : public VersionUpdater {
++ public:
++  explicit VersionUpdaterEmber(bool profile_allows_updates)
++      : profile_allows_updates_(profile_allows_updates) {}
++
++  void CheckForUpdate(StatusCallback callback, PromoteCallback) override {
++    if (!profile_allows_updates_) {
++      callback.Run(DISABLED, 0, false, false, {}, 0,
++                   u"Check for updates from a regular Ember window.");
++      return;
++    }
++    callback_ = std::move(callback);
++    auto& updater = ember::UpdateService::Get();
++    if (!subscription_) {
++      subscription_.emplace(updater.Observe(base::BindRepeating(
++          &VersionUpdaterEmber::OnStatus, base::Unretained(this))));
++    }
++    OnStatus();
++    updater.Check();
++  }
++
++  void InstallEmberUpdate() override {
++    if (profile_allows_updates_) {
++      ember::UpdateService::Get().Install();
++    }
++  }
++
++ private:
++  void OnStatus() {
++    auto& updater = ember::UpdateService::Get();
++    Status status = DISABLED;
++    switch (updater.status()) {
++      case UpdateStatus::kIdle:
++      case UpdateStatus::kUnsupported:
++        break;
++      case UpdateStatus::kChecking:
++        status = CHECKING;
++        break;
++      case UpdateStatus::kAvailable:
++        status = EMBER_UPDATE_AVAILABLE;
++        break;
++      case UpdateStatus::kInstalling:
++        status = UPDATING;
++        break;
++      case UpdateStatus::kRestart:
++        status = NEARLY_UPDATED;
++        break;
++      case UpdateStatus::kCurrent:
++        status = UPDATED;
++        break;
++      case UpdateStatus::kFailed:
++        status = FAILED;
++        break;
++    }
++    callback_.Run(status, 0, false, false, {}, 0, updater.message());
++  }
++
++  const bool profile_allows_updates_;
++  StatusCallback callback_;
++  std::optional<base::CallbackListSubscription> subscription_;
++};
++
++}  // namespace
++
++std::unique_ptr<VersionUpdater> VersionUpdater::Create(
++    content::WebContents* web_contents) {
++  return std::make_unique<VersionUpdaterEmber>(
++      web_contents && !web_contents->GetBrowserContext()->IsOffTheRecord());
++}
+diff --git a/chrome/browser/ui/webui/settings/about_handler.cc b/chrome/browser/ui/webui/settings/about_handler.cc
+--- a/chrome/browser/ui/webui/settings/about_handler.cc
++++ b/chrome/browser/ui/webui/settings/about_handler.cc
+@@ -278,6 +278,9 @@
+     case VersionUpdater::NEED_PERMISSION_TO_UPDATE:
+       status_str = "need_permission_to_update";
+       break;
++    case VersionUpdater::EMBER_UPDATE_AVAILABLE:
++      status_str = "ember_update_available";
++      break;
+     case VersionUpdater::DEFERRED:
+       status_str = "deferred";
+       break;
+@@ -300,6 +303,12 @@
+ }
+ 
+ void AboutHandler::RegisterMessages() {
++#if BUILDFLAG(IS_WIN)
++  web_ui()->RegisterMessageCallback(
++      "installEmberUpdate",
++      base::BindRepeating(&AboutHandler::HandleInstallEmberUpdate,
++                          base::Unretained(this)));
++#endif
+   web_ui()->RegisterMessageCallback(
+       "aboutPageReady", base::BindRepeating(&AboutHandler::HandlePageReady,
+                                             base::Unretained(this)));
+@@ -488,6 +497,14 @@
+   AllowJavascript();
+ }
+ 
++#if BUILDFLAG(IS_WIN)
++void AboutHandler::HandleInstallEmberUpdate(const base::ListValue& args) {
++  if (args.empty() && IsJavascriptAllowed()) {
++    version_updater_->InstallEmberUpdate();
++  }
++}
++#endif
++
+ void AboutHandler::HandleRefreshUpdateStatus(const base::ListValue& args) {
+   AllowJavascript();
+   RefreshUpdateStatus();
+diff --git a/chrome/browser/ui/webui/settings/about_handler.h b/chrome/browser/ui/webui/settings/about_handler.h
+--- a/chrome/browser/ui/webui/settings/about_handler.h
++++ b/chrome/browser/ui/webui/settings/about_handler.h
+@@ -66,6 +66,9 @@
+   // Called once when the page has loaded. On ChromeOS, this gets the current
+   // update status. On other platforms, it will request and perform an update
+   // (if one is available).
++#if BUILDFLAG(IS_WIN)
++  void HandleInstallEmberUpdate(const base::ListValue& args);
++#endif
+   void HandleRefreshUpdateStatus(const base::ListValue& args);
+   void RefreshUpdateStatus();
+ 
+diff --git a/chrome/browser/upgrade_detector/BUILD.gn b/chrome/browser/upgrade_detector/BUILD.gn
+--- a/chrome/browser/upgrade_detector/BUILD.gn
++++ b/chrome/browser/upgrade_detector/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/ui.gni")
++import("//chrome/common/features.gni")
+ 
+ source_set("build_state_observer") {
+   public = [ "build_state_observer.h" ]
+@@ -51,6 +52,9 @@
+ 
+   if (is_win) {
+     sources += [ "registry_monitor.h" ]
++    if (!is_chrome_branded) {
++      sources += [ "ember_update_service.h" ]
++    }
+   }
+ 
+   if (is_mac) {
+@@ -120,6 +124,17 @@
+       "get_installed_version_win.cc",
+       "registry_monitor.cc",
+     ]
++    if (!is_chrome_branded) {
++      sources += [
++        "ember_update_config.h",
++        "ember_update_service.cc",
++      ]
++      deps += [
++        "//chrome/browser/net",
++        "//chrome/installer/util:with_no_strings",
++        "//crypto",
++      ]
++    }
+   }
+ 
+   if (is_mac) {
+diff --git a/chrome/browser/upgrade_detector/ember_update_config.h b/chrome/browser/upgrade_detector/ember_update_config.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/upgrade_detector/ember_update_config.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_CONFIG_H_
++#define CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_CONFIG_H_
++
++namespace ember {
++
++inline constexpr char kUpdateRepository[] = "https://github.com/v11exe/ember";
++inline constexpr char kUpdatePublicKeyHex[] =
++    "a83883ee87faa4fbd7a73d53d8069ced119aba1c54804c7d646ca3aab389cc05";
++
++}  // namespace ember
++
++#endif  // CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_CONFIG_H_
+diff --git a/chrome/browser/upgrade_detector/ember_update_service.cc b/chrome/browser/upgrade_detector/ember_update_service.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/upgrade_detector/ember_update_service.cc
+@@ -0,0 +1,354 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/upgrade_detector/ember_update_service.h"
++
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/files/file.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_temp_dir.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/process/launch.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "chrome/browser/net/system_network_context_manager.h"
++#include "chrome/browser/upgrade_detector/ember_update_config.h"
++#include "chrome/common/chrome_switches.h"
++#include "chrome/installer/util/helper.h"
++#include "chrome/installer/util/install_util.h"
++#include "chrome/installer/util/util_constants.h"
++#include "components/version_info/version_info.h"
++#include "crypto/hash.h"
++#include "crypto/keypair.h"
++#include "crypto/sign.h"
++#include "net/base/load_flags.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "url/gurl.h"
++
++namespace ember {
++namespace {
++
++constexpr int kManifestLimit = 8192;
++constexpr int kInstallerLimit = 512 * 1024 * 1024;
++constexpr base::FilePath::CharType kInstallerName[] =
++    FILE_PATH_LITERAL("ember-installer-x64.exe");
++
++constexpr net::NetworkTrafficAnnotationTag kAnnotation =
++    net::DefineNetworkTrafficAnnotation("ember_browser_updates", R"(
++      semantics {
++        sender: "Ember browser updates"
++        description: "Checks the public Ember release feed and downloads an
++                      installer after the user chooses to install an update."
++        trigger: "Browser startup, periodic checks while running, or a user
++                  action in About Ember."
++        data: "Public release URLs and ordinary connection metadata. No profile
++               information, cookies, or login credentials."
++        destination: WEBSITE
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "The disable-background-networking switch disables background
++                  checks. An installer is downloaded only on user request."
++        policy_exception_justification: "No dedicated Ember updater policy."
++      })");
++
++bool IsAllowedUpdateUrl(const GURL& url) {
++  return url.is_valid() && url.SchemeIs("https") && !url.has_username() &&
++         !url.has_password() && !url.has_port() &&
++         (url.host() == "github.com" ||
++          url.host() == "release-assets.githubusercontent.com" ||
++          url.host() == "objects.githubusercontent.com");
++}
++
++}  // namespace
++
++UpdateService::UpdateService() = default;
++UpdateService::~UpdateService() = default;
++
++// static
++UpdateService& UpdateService::Get() {
++  static base::NoDestructor<UpdateService> service;
++  return *service;
++}
++
++void UpdateService::Start() {
++  shutting_down_ = false;
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kDisableBackgroundNetworking)) {
++    startup_.Start(FROM_HERE, base::Seconds(30), this, &UpdateService::Check);
++    periodic_.Start(FROM_HERE, base::Hours(6), this, &UpdateService::Check);
++  }
++}
++
++void UpdateService::Shutdown() {
++  shutting_down_ = true;
++  startup_.Stop();
++  periodic_.Stop();
++  weak_factory_.InvalidateWeakPtrs();
++  loader_.reset();
++  release_.reset();
++  status_ = Status::kIdle;
++  message_.clear();
++}
++
++base::CallbackListSubscription UpdateService::Observe(
++    base::RepeatingClosure callback) {
++  return observers_.Add(std::move(callback));
++}
++
++// static
++UpdateService::InstallState UpdateService::ReadInstallState() {
++  if (!InstallUtil::IsPerUserInstall() ||
++      !installer::IsCurrentProcessInstalled()) {
++    return {false, {}};
++  }
++  return {true, InstallUtil::GetChromeVersion(/*system_install=*/false)};
++}
++
++void UpdateService::Check() {
++  if (shutting_down_ || status_ == Status::kChecking ||
++      status_ == Status::kInstalling || status_ == Status::kRestart) {
++    return;
++  }
++  release_.reset();
++  Publish(Status::kChecking, u"Checking for updates…");
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock()},
++      base::BindOnce(&UpdateService::ReadInstallState),
++      base::BindOnce(&UpdateService::OnInstallState,
++                     weak_factory_.GetWeakPtr()));
++}
++
++void UpdateService::OnInstallState(InstallState installed) {
++  if (!installed.supported || !installed.version.IsValid()) {
++    Publish(Status::kUnsupported,
++            u"Updates are available for per-user installs of Ember.");
++    return;
++  }
++  if (installed.version > version_info::GetVersion()) {
++    Publish(Status::kRestart, u"Restart Ember to finish the update.");
++    return;
++  }
++  OpenRequest(GURL(std::string(kUpdateRepository) +
++                   "/releases/latest/download/ember-update.json"),
++              /*downloading=*/false);
++}
++
++void UpdateService::OpenRequest(const GURL& url, bool downloading) {
++  if (!IsAllowedUpdateUrl(url)) {
++    Publish(Status::kFailed, u"The update address is invalid.");
++    return;
++  }
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->load_flags = net::LOAD_DISABLE_CACHE;
++  loader_ = network::SimpleURLLoader::Create(std::move(request), kAnnotation);
++  loader_->SetTimeoutDuration(downloading ? base::Minutes(15)
++                                          : base::Seconds(30));
++  loader_->SetOnRedirectCallback(base::BindRepeating(
++      [](base::WeakPtr<UpdateService> service, const GURL&,
++         const net::RedirectInfo& redirect,
++         const network::mojom::URLResponseHead&, std::vector<std::string>*) {
++        if (service) {
++          service->OnRedirect(redirect.new_url);
++        }
++      },
++      weak_factory_.GetWeakPtr()));
++  auto factory =
++      SystemNetworkContextManager::GetInstance()->GetSharedURLLoaderFactory();
++  if (downloading) {
++    loader_->DownloadToTempFile(
++        factory.get(),
++        base::BindOnce(&UpdateService::OnDownload, weak_factory_.GetWeakPtr()),
++        release_->bytes);
++  } else {
++    loader_->DownloadToString(
++        factory.get(),
++        base::BindOnce(&UpdateService::OnManifest, weak_factory_.GetWeakPtr()),
++        kManifestLimit);
++  }
++}
++
++void UpdateService::OnRedirect(const GURL& new_url) {
++  if (!IsAllowedUpdateUrl(new_url)) {
++    loader_.reset();
++    Publish(Status::kFailed,
++            u"The update was redirected to an unexpected address.");
++  }
++}
++
++// static
++std::optional<UpdateService::Release> UpdateService::ParseRelease(
++    const std::string& envelope) {
++  auto outer = base::JSONReader::ReadDict(envelope, base::JSON_PARSE_RFC);
++  if (!outer) {
++    return std::nullopt;
++  }
++  const auto* payload_encoded = outer->FindString("payload");
++  const auto* signature_encoded = outer->FindString("signature");
++  std::string payload;
++  std::string signature;
++  std::array<uint8_t, 32> public_key;
++  if (!payload_encoded || !signature_encoded ||
++      !base::Base64Decode(*payload_encoded, &payload) ||
++      !base::Base64Decode(*signature_encoded, &signature) ||
++      signature.size() != 64 ||
++      !base::HexStringToSpan(kUpdatePublicKeyHex, public_key) ||
++      !crypto::sign::Verify(
++          crypto::sign::SignatureKind::ED25519,
++          crypto::keypair::PublicKey::FromEd25519PublicKey(public_key),
++          base::as_byte_span(payload), base::as_byte_span(signature))) {
++    return std::nullopt;
++  }
++  auto fields = base::JSONReader::ReadDict(payload, base::JSON_PARSE_RFC);
++  if (!fields || fields->FindInt("schema") != 1) {
++    return std::nullopt;
++  }
++  const auto* product = fields->FindString("product");
++  const auto* platform = fields->FindString("platform");
++  const auto* version = fields->FindString("version");
++  const auto* hash = fields->FindString("sha256");
++  const auto bytes = fields->FindInt("bytes");
++  if (!product || *product != "ember" || !platform ||
++      *platform != "windows-x64" || !version || !hash || !bytes ||
++      *bytes <= 0 || *bytes > kInstallerLimit) {
++    return std::nullopt;
++  }
++  Release release{base::Version(*version), {}, *bytes};
++  if (!release.version.IsValid() || release.version.components().size() != 4 ||
++      release.version.GetString() != *version ||
++      !base::HexStringToSpan(*hash, release.hash)) {
++    return std::nullopt;
++  }
++  for (const auto component : release.version.components()) {
++    if (component > 65535) {
++      return std::nullopt;
++    }
++  }
++  return release;
++}
++
++void UpdateService::OnManifest(std::optional<std::string> body) {
++  loader_.reset();
++  if (!body) {
++    Publish(Status::kFailed, u"Couldn’t reach the Ember update feed.");
++    return;
++  }
++  release_ = ParseRelease(*body);
++  if (!release_) {
++    Publish(Status::kFailed, u"Couldn’t verify the Ember update information.");
++    return;
++  }
++  if (release_->version <= version_info::GetVersion()) {
++    release_.reset();
++    Publish(Status::kCurrent, u"Ember is up to date.");
++    return;
++  }
++  Publish(Status::kAvailable,
++          u"Ember " + base::ASCIIToUTF16(release_->version.GetString()) +
++              u" is available.");
++}
++
++void UpdateService::Install() {
++  if (shutting_down_ || status_ != Status::kAvailable || !release_) {
++    return;
++  }
++  Publish(Status::kInstalling, u"Downloading and installing the update…");
++  OpenRequest(GURL(std::string(kUpdateRepository) + "/releases/download/" +
++                   "ember-windows-" + release_->version.GetString() +
++                   "/ember-installer-x64.exe"),
++              /*downloading=*/true);
++}
++
++void UpdateService::OnDownload(base::FilePath download) {
++  loader_.reset();
++  if (download.empty()) {
++    Publish(Status::kFailed, u"Couldn’t download the Ember installer.");
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++      base::BindOnce(&UpdateService::VerifyAndInstall, std::move(download),
++                     *release_),
++      base::BindOnce(&UpdateService::OnInstalled, weak_factory_.GetWeakPtr()));
++}
++
++// static
++bool UpdateService::VerifyAndInstall(const base::FilePath& download,
++                                     Release release) {
++  base::ScopedTempDir staging;
++  if (!staging.CreateUniqueTempDir()) {
++    base::DeleteFile(download);
++    return false;
++  }
++  const auto executable = staging.GetPath().Append(kInstallerName);
++  if (!base::Move(download, executable)) {
++    base::DeleteFile(download);
++    return false;
++  }
++  const auto installed = ReadInstallState();
++  if (!installed.supported || !installed.version.IsValid() ||
++      release.version <= installed.version ||
++      release.version <= version_info::GetVersion()) {
++    return false;
++  }
++  // Keep the exact verified bytes locked against writes and deletion until
++  // CreateProcess has opened the image. This file is never renderer-owned.
++  base::File file(executable, base::File::FLAG_OPEN | base::File::FLAG_READ |
++                                  base::File::FLAG_WIN_EXCLUSIVE_WRITE);
++  std::array<uint8_t, crypto::hash::kSha256Size> digest;
++  if (file.GetLength() != release.bytes ||
++      !crypto::hash::HashFile(crypto::hash::kSha256, &file, digest) ||
++      digest != release.hash) {
++    return false;
++  }
++  base::CommandLine command(executable);
++  command.AppendSwitch(installer::switches::kDoNotLaunchChrome);
++  base::LaunchOptions options;
++  options.start_hidden = true;
++  options.current_directory = staging.GetPath();
++  auto process = base::LaunchProcess(command, options);
++  file.Close();
++  int exit_code = -1;
++  if (!process.IsValid() || !process.WaitForExit(&exit_code) ||
++      exit_code != 0) {
++    return false;
++  }
++  const auto updated = InstallUtil::GetChromeVersion(/*system_install=*/false);
++  return updated.IsValid() && updated >= release.version;
++}
++
++void UpdateService::OnInstalled(bool ok) {
++  release_.reset();
++  if (ok) {
++    Publish(Status::kRestart, u"Restart Ember to finish the update.");
++  } else {
++    Publish(
++        Status::kFailed,
++        u"Couldn’t verify or install the Ember update. Check again to retry.");
++  }
++}
++
++void UpdateService::Publish(Status status, std::u16string message) {
++  status_ = status;
++  message_ = std::move(message);
++  observers_.Notify();
++}
++
++}  // namespace ember
+diff --git a/chrome/browser/upgrade_detector/ember_update_service.h b/chrome/browser/upgrade_detector/ember_update_service.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/upgrade_detector/ember_update_service.h
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_SERVICE_H_
++#define CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_SERVICE_H_
++
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/callback_list.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "base/version.h"
++
++namespace base {
++class FilePath;
++template <typename T>
++class NoDestructor;
++}  // namespace base
++
++namespace network {
++class SimpleURLLoader;
++}  // namespace network
++
++class GURL;
++
++namespace ember {
++
++class UpdateService {
++ public:
++  enum class Status {
++    kIdle,
++    kChecking,
++    kCurrent,
++    kAvailable,
++    kInstalling,
++    kRestart,
++    kUnsupported,
++    kFailed,
++  };
++
++  static UpdateService& Get();
++
++  void Start();
++  void Shutdown();
++  void Check();
++  void Install();
++  base::CallbackListSubscription Observe(base::RepeatingClosure callback);
++
++  Status status() const { return status_; }
++  const std::u16string& message() const { return message_; }
++
++ private:
++  friend class base::NoDestructor<UpdateService>;
++  struct Release {
++    base::Version version;
++    std::array<uint8_t, 32> hash;
++    int64_t bytes;
++  };
++  struct InstallState {
++    bool supported;
++    base::Version version;
++  };
++
++  UpdateService();
++  ~UpdateService();
++  static InstallState ReadInstallState();
++  static std::optional<Release> ParseRelease(const std::string& envelope);
++  static bool VerifyAndInstall(const base::FilePath& download, Release release);
++
++  void OnInstallState(InstallState installed);
++  void OnManifest(std::optional<std::string> body);
++  void OnDownload(base::FilePath download);
++  void OnInstalled(bool ok);
++  void OnRedirect(const GURL& new_url);
++  void OpenRequest(const GURL& url, bool downloading);
++  void Publish(Status status, std::u16string message = {});
++
++  bool shutting_down_ = false;
++  Status status_ = Status::kIdle;
++  std::u16string message_;
++  std::optional<Release> release_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  base::OneShotTimer startup_;
++  base::RepeatingTimer periodic_;
++  base::RepeatingClosureList observers_;
++  base::WeakPtrFactory<UpdateService> weak_factory_{this};
++};
++
++}  // namespace ember
++
++#endif  // CHROME_BROWSER_UPGRADE_DETECTOR_EMBER_UPDATE_SERVICE_H_
+diff --git a/chrome/browser/upgrade_detector/upgrade_detector_impl.cc b/chrome/browser/upgrade_detector/upgrade_detector_impl.cc
+--- a/chrome/browser/upgrade_detector/upgrade_detector_impl.cc
++++ b/chrome/browser/upgrade_detector/upgrade_detector_impl.cc
+@@ -26,6 +26,7 @@
+ #include "base/time/default_tick_clock.h"
+ #include "base/time/tick_clock.h"
+ #include "base/time/time.h"
++#include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/buildflags.h"
+@@ -41,6 +42,10 @@
+ #include "components/version_info/version_info.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
++
++#if BUILDFLAG(IS_WIN) && !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++#include "chrome/browser/upgrade_detector/ember_update_service.h"
++#endif
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/installer/util/google_update_settings.h"
+@@ -432,6 +437,9 @@
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+   UpgradeDetector::Init();
++#if BUILDFLAG(IS_WIN) && !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++  ember::UpdateService::Get().Start();
++#endif
+ 
+   const base::CommandLine& cmd_line = *base::CommandLine::ForCurrentProcess();
+   // The different command line switches that affect testing can't be used
+@@ -497,6 +505,9 @@
+ 
+ void UpgradeDetectorImpl::Shutdown() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++#if BUILDFLAG(IS_WIN) && !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++  ember::UpdateService::Get().Shutdown();
++#endif
+   weak_factory_.InvalidateWeakPtrs();
+   variations::VariationsService* variations_service =
+       g_browser_process->variations_service();

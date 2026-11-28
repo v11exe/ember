@@ -1,0 +1,24 @@
+diff --git a/chrome/browser/ui/views/frame/ember_url_presentation.cc b/chrome/browser/ui/views/frame/ember_url_presentation.cc
+--- a/chrome/browser/ui/views/frame/ember_url_presentation.cc
++++ b/chrome/browser/ui/views/frame/ember_url_presentation.cc
+@@ -51,7 +51,7 @@
+   if (name == u"settings" || name == u"preferences") {
+     return GURL(chrome::kChromeUISettingsURL);
+   }
+-  if (name == u"history") {
++  if (name == u"history" || name == u"his") {
+     return GURL(chrome::kChromeUIHistoryURL);
+   }
+   if (name == u"downloads") {
+diff --git a/chrome/browser/ui/views/frame/ember_url_presentation_unittest.cc b/chrome/browser/ui/views/frame/ember_url_presentation_unittest.cc
+--- a/chrome/browser/ui/views/frame/ember_url_presentation_unittest.cc
++++ b/chrome/browser/ui/views/frame/ember_url_presentation_unittest.cc
+@@ -41,6 +41,8 @@
+   EXPECT_EQ(GURL("chrome://settings/"), ResolveInternalPageName(u" Settings "));
+   EXPECT_EQ(GURL("chrome://newtab/"), ResolveInternalPageName(u"new tab"));
+   EXPECT_EQ(GURL("chrome://history/"), ResolveInternalPageName(u"HISTORY"));
++  EXPECT_EQ(GURL("chrome://history/"), ResolveInternalPageName(u" His "));
++  EXPECT_FALSE(ResolveInternalPageName(u"his story").is_valid());
+   EXPECT_EQ(GURL("chrome://bookmarks/"), ResolveInternalPageName(u"bookmarks"));
+   EXPECT_FALSE(ResolveInternalPageName(u"settings for laptop").is_valid());
+ }

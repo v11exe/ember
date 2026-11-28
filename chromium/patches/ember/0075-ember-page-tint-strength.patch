@@ -1,0 +1,25 @@
+diff --git a/chrome/browser/ui/views/ember/ember_page_tint_math.h b/chrome/browser/ui/views/ember/ember_page_tint_math.h
+--- a/chrome/browser/ui/views/ember/ember_page_tint_math.h
++++ b/chrome/browser/ui/views/ember/ember_page_tint_math.h
+@@ -38,15 +38,15 @@
+   if (chroma <= 12) {
+     return {};
+   }
+-  PageTintPixel tint{(r - low) * 80 / chroma, (g - low) * 80 / chroma,
+-                     (b - low) * 80 / chroma, 158};
++  PageTintPixel tint{(r - low) * 96 / chroma, (g - low) * 96 / chroma,
++                     (b - low) * 96 / chroma, 160};
+   // Bound luminance even over a white desktop: more desktop translucency must
+   // not turn the light native tab labels/icons into low-contrast text.
+   const int luminance = (54 * tint.r + 183 * tint.g + 19 * tint.b) / 256;
+-  if (luminance > 8) {
+-    tint.r = tint.r * 8 / luminance;
+-    tint.g = tint.g * 8 / luminance;
+-    tint.b = tint.b * 8 / luminance;
++  if (luminance > 12) {
++    tint.r = tint.r * 12 / luminance;
++    tint.g = tint.g * 12 / luminance;
++    tint.b = tint.b * 12 / luminance;
+   }
+   const int strength = chroma >= 84 ? 255 : (chroma - 12) * 255 / 72;
+   return BlendPageTint({}, tint, strength);

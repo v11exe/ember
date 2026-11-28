@@ -116,6 +116,12 @@ test('the Ember patch series is ordered, local, and complete', () => {
     'ember/0071-ember-settings-cards-and-unscoped-tab-search.patch',
     'ember/0072-ember-automatic-crash-recovery-and-lazy-audio.patch',
     'ember/0073-ember-default-wallpapers-and-translucency.patch',
+    'ember/0074-ember-spatial-page-tint-and-ui-interactions.patch',
+    'ember/0075-ember-page-tint-strength.patch',
+    'ember/0076-ember-remote-updates.patch',
+    'ember/0077-ember-windows-release-version.patch',
+    'ember/0078-ember-product-version.patch',
+    'ember/0079-ember-history-shortcut.patch',
   ]);
   for (const entry of entries) {
     assert.equal(fs.existsSync(path.join(port.PATCHES_ROOT, ...entry.split('/'))), true);

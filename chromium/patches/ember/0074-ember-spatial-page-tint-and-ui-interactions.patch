@@ -1,0 +1,1184 @@
+diff --git a/chrome/browser/resources/settings/appearance_page/appearance_page.html b/chrome/browser/resources/settings/appearance_page/appearance_page.html
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html
+@@ -411,15 +411,8 @@
+           sub-label="One favicon column in either width; Ctrl+L opens search">
+       </settings-toggle-button>
+         <div class="cr-row">
+-          <div class="flex cr-padded-text" aria-hidden="true">
+-            Ember Favorites rows
+-            <div class="secondary">One through seven rows</div>
+-          </div>
+-          <settings-dropdown-menu id="emberFavoritesRows"
+-              label="Ember Favorites rows"
+-              pref-key="ember.favorites.rows"
+-              menu-options="[[emberFavoritesRowOptions_]]">
+-          </settings-dropdown-menu>
++          <div class="secondary">Favorites fill the available space above the footer.
++            Lower Favorites stay saved when the window is too short.</div>
+         </div>
+ 
+         <div class="cr-row">
+diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -3968,6 +3968,9 @@
+       "views/frame/browser_native_widget_factory.h",
+       "views/ember/ember_glass_material.cc",
+       "views/ember/ember_glass_material.h",
++      "views/ember/ember_page_tint_controller.cc",
++      "views/ember/ember_page_tint_controller.h",
++      "views/ember/ember_page_tint_math.h",
+       "views/ember/ember_glass_overlay_controller.cc",
+       "views/ember/ember_glass_overlay_controller.h",
+       "views/ember/ember_glass_transition.cc",
+diff --git a/chrome/browser/ui/layout_constants.cc b/chrome/browser/ui/layout_constants.cc
+--- a/chrome/browser/ui/layout_constants.cc
++++ b/chrome/browser/ui/layout_constants.cc
+@@ -98,7 +98,8 @@
+     case LayoutConstant::kTabAlertIndicatorIconWidth:
+       return touch_ui ? 12 : 16;
+     case LayoutConstant::kTabCloseButtonSize:
+-      return touch_ui ? 24 : 12;
++      // A readable Opera GX-scale X, retaining native hit testing/layout.
++      return touch_ui ? 24 : 16;
+     case LayoutConstant::kTabHeight:
+       return 28;
+     case LayoutConstant::kTabStripHeight:
+diff --git a/chrome/browser/ui/views/ember/ember_page_tint_controller.cc b/chrome/browser/ui/views/ember/ember_page_tint_controller.cc
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/ember/ember_page_tint_controller.cc
+@@ -0,0 +1,385 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/ember/ember_page_tint_controller.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <limits>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/thumbnails/background_thumbnail_video_capturer.h"
++#include "chrome/browser/ui/views/ember/ember_page_tint_math.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/top_container_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/visibility.h"
++#include "content/public/browser/weak_document_ptr.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "skia/ext/image_operations.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace ember {
++namespace {
++constexpr int kMaterialWidth = 128;
++constexpr int kMaterialHeight = 96;
++using Field = std::array<PageTintPixel, kPageTintGrid * kPageTintGrid>;
++using Material = std::array<PageTintPixel, kMaterialWidth * kMaterialHeight>;
++
++PageTintPixel Sample(const Field& field, double x, double y) {
++  x = std::clamp(x, 0.0, 1.0) * (kPageTintGrid - 1);
++  y = std::clamp(y, 0.0, 1.0) * (kPageTintGrid - 1);
++  const int left = static_cast<int>(x);
++  const int top = static_cast<int>(y);
++  const int right = std::min(left + 1, kPageTintGrid - 1);
++  const int bottom = std::min(top + 1, kPageTintGrid - 1);
++  return BlendPageTint(
++      BlendPageTint(field[top * kPageTintGrid + left],
++                    field[top * kPageTintGrid + right], (x - left) * 255),
++      BlendPageTint(field[bottom * kPageTintGrid + left],
++                    field[bottom * kPageTintGrid + right], (x - left) * 255),
++      (y - top) * 255);
++}
++}  // namespace
++
++class EmberPageTintController::State : public gfx::AnimationDelegate {
++ public:
++  explicit State(BrowserView* browser)
++      : browser_(browser), animation_(base::Milliseconds(220), 30, this) {}
++  ~State() override = default;
++
++  // Each visible split pane has its own source/document guard. Neutral panes
++  // remain in the geometry list so an adjacent website cannot tint their edge.
++  class Pane : public content::WebContentsObserver {
++   public:
++    Pane(State* owner, content::WebContents* contents)
++        : content::WebContentsObserver(contents), owner_(owner) {}
++    ~Pane() override = default;
++    void Update(const gfx::Rect& bounds) {
++      bounds_ = bounds;
++      auto* frame =
++          web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
++      auto* view = frame ? frame->GetView() : nullptr;
++      const bool eligible =
++          frame && frame->IsRenderFrameLive() && view &&
++          web_contents()->GetVisibility() == content::Visibility::VISIBLE &&
++          ShouldTintUrl(web_contents()->GetLastCommittedURL());
++      if (!eligible) {
++        Stop();
++        return;
++      }
++      const auto size = view->GetViewBounds().size();
++      if (capturer_ && document_.AsRenderFrameHostIfValid() == frame &&
++          source_size_ == size) {
++        return;
++      }
++      Stop();
++      if (size.IsEmpty()) {
++        return;
++      }
++      source_size_ = size;
++      document_ = frame->GetWeakDocumentPtr();
++      ThumbnailCaptureInfo info;
++      info.source_size = size;
++      info.copy_rect = gfx::Rect(size);
++      const double scale = 192.0 / std::max(size.width(), size.height());
++      info.target_size =
++          gfx::Size(std::max(1, static_cast<int>(size.width() * scale)),
++                    std::max(1, static_cast<int>(size.height() * scale)));
++      capturer_ = std::make_unique<BackgroundThumbnailVideoCapturer>(
++          web_contents(),
++          base::BindRepeating(&Pane::Frame, weak_factory_.GetWeakPtr()),
++          base::Milliseconds(200));
++      capturer_->Start(info);
++    }
++    void Stop() {
++      weak_factory_.InvalidateWeakPtrs();
++      capturer_.reset();
++      document_ = {};
++      field_.fill({});
++    }
++    const gfx::Rect& bounds() const { return bounds_; }
++    const Field& field() const { return field_; }
++
++   private:
++    void Frame(const SkBitmap& frame, uint64_t) {
++      auto* document = document_.AsRenderFrameHostIfValid();
++      auto* view = document ? document->GetView() : nullptr;
++      if (!document || !web_contents() ||
++          document != web_contents()->GetPrimaryMainFrame() || !view ||
++          web_contents()->GetVisibility() != content::Visibility::VISIBLE ||
++          !ShouldTintUrl(web_contents()->GetLastCommittedURL())) {
++        return;
++      }
++      if (view->GetViewBounds().size() != source_size_) {
++        // Never destroy the video consumer while its callback is on the stack.
++        owner_->PostUpdate();
++        return;
++      }
++      if (frame.empty()) {
++        return;
++      }
++      const SkBitmap small = skia::ImageOperations::Resize(
++          frame, skia::ImageOperations::RESIZE_BOX, kPageTintGrid,
++          kPageTintGrid);
++      if (small.empty()) {
++        return;
++      }
++      for (int y = 0; y < kPageTintGrid; ++y) {
++        for (int x = 0; x < kPageTintGrid; ++x) {
++          const SkColor color = small.getColor(x, y);
++          field_[y * kPageTintGrid + x] =
++              PageTintFromColor(SkColorGetR(color), SkColorGetG(color),
++                                SkColorGetB(color), SkColorGetA(color));
++        }
++      }
++      BlurPageTint(field_.data());
++      owner_->Retarget();
++    }
++    void PrimaryPageChanged(content::Page&) override {
++      Stop();
++      owner_->Reset();
++      owner_->PostUpdate();
++    }
++    void OnVisibilityChanged(content::Visibility visibility) override {
++      if (visibility != content::Visibility::VISIBLE) {
++        Stop();
++        owner_->Reset();
++      }
++      owner_->PostUpdate();
++    }
++    void WebContentsDestroyed() override {
++      Stop();
++      Observe(nullptr);
++      owner_->Reset();
++      owner_->PostUpdate();
++    }
++    raw_ptr<State> owner_;
++    gfx::Rect bounds_;
++    gfx::Size source_size_;
++    Field field_;
++    content::WeakDocumentPtr document_;
++    std::unique_ptr<BackgroundThumbnailVideoCapturer> capturer_;
++    base::WeakPtrFactory<Pane> weak_factory_{this};
++  };
++
++  void PostUpdate() {
++    if (update_pending_) {
++      return;
++    }
++    update_pending_ = true;
++    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&State::Update, weak_factory_.GetWeakPtr()));
++  }
++  void Update() {
++    update_pending_ = false;
++    auto* widget = browser_->GetWidget();
++    if (!widget || !widget->IsVisible() || widget->IsMinimized() ||
++        !browser_->GetIsNormalType()) {
++      panes_.clear();
++      Reset();
++      return;
++    }
++    std::vector<std::unique_ptr<Pane>> next;
++    bool changed = false;
++    for (auto* container : browser_->GetContentsContainerViews()) {
++      auto* contents_view = container->contents_view();
++      auto* source = contents_view->web_contents();  // Never creates a tab.
++      if (!source || !contents_view->IsDrawn()) {
++        continue;
++      }
++      auto found = std::ranges::find_if(panes_, [source](const auto& pane) {
++        return pane && pane->web_contents() == source;
++      });
++      std::unique_ptr<Pane> pane;
++      if (found != panes_.end()) {
++        pane = std::move(*found);
++      } else {
++        pane = std::make_unique<Pane>(this, source);
++        changed = true;
++      }
++      auto* frame = source->GetPrimaryMainFrame();
++      auto* view = frame ? frame->GetView() : nullptr;
++      gfx::Rect bounds =
++          view ? view->GetViewBounds() : contents_view->GetBoundsInScreen();
++      bounds.Offset(-browser_->GetBoundsInScreen().x(),
++                    -browser_->GetBoundsInScreen().y());
++      pane->Update(bounds);
++      next.push_back(std::move(pane));
++    }
++    changed |=
++        std::ranges::any_of(panes_, [](const auto& pane) { return !!pane; });
++    panes_ = std::move(next);
++    if (changed) {
++      Reset();  // No outgoing-tab pixels can survive selection or split
++                // removal.
++    }
++    Retarget();
++  }
++  void Reset() {
++    animation_.Stop();
++    from_.fill({});
++    target_.fill({});
++    displayed_.fill({});
++    bitmap_.reset();
++    Repaint();
++  }
++  void Retarget() {
++    const auto size = browser_->size();
++    if (size.IsEmpty()) {
++      return;
++    }
++    Material target;
++    bool colored = false;
++    for (int y = 0; y < kMaterialHeight; ++y) {
++      for (int x = 0; x < kMaterialWidth; ++x) {
++        const double px = (x + .5) * size.width() / kMaterialWidth;
++        const double py = (y + .5) * size.height() / kMaterialHeight;
++        const Pane* nearest = nullptr;
++        double distance = std::numeric_limits<double>::max();
++        for (const auto& pane : panes_) {
++          const auto& bounds = pane->bounds();
++          if (bounds.IsEmpty()) {
++            continue;
++          }
++          const double dx =
++              px - std::clamp(px, double(bounds.x()), double(bounds.right()));
++          const double dy =
++              py - std::clamp(py, double(bounds.y()), double(bounds.bottom()));
++          const double squared = dx * dx + dy * dy;
++          if (squared < distance) {
++            nearest = pane.get();
++            distance = squared;
++          }
++        }
++        PageTintPixel pixel;
++        if (nearest) {
++          const auto& bounds = nearest->bounds();
++          pixel = Sample(nearest->field(), (px - bounds.x()) / bounds.width(),
++                         (py - bounds.y()) / bounds.height());
++        }
++        colored |= pixel != PageTintPixel();
++        target[y * kMaterialWidth + x] = pixel;
++      }
++    }
++    if (!colored) {
++      Reset();  // Exact old grey/opacity, including internal and Google pages.
++      return;
++    }
++    if (target == target_) {
++      return;
++    }
++    from_ = displayed_;
++    target_ = target;
++    animation_.Stop();
++    if (gfx::Animation::PrefersReducedMotion()) {
++      Present(255);
++    } else {
++      animation_.SetDuration(base::Milliseconds(220));
++      animation_.Start();
++    }
++  }
++  bool Paint(gfx::Canvas* canvas) const {
++    if (bitmap_.empty()) {
++      return false;
++    }
++    canvas->DrawImageInt(gfx::ImageSkia::CreateFrom1xBitmap(bitmap_), 0, 0,
++                         kMaterialWidth, kMaterialHeight, 0, 0,
++                         browser_->width(), browser_->height(), true);
++    return true;
++  }
++
++ private:
++  void AnimationProgressed(const gfx::Animation*) override {
++    Present(gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT,
++                                       animation_.GetCurrentValue()) *
++            255);
++  }
++  void AnimationEnded(const gfx::Animation*) override { Present(255); }
++  void Present(int amount) {
++    SkBitmap bitmap;
++    if (!bitmap.tryAllocN32Pixels(kMaterialWidth, kMaterialHeight)) {
++      return;
++    }
++    for (size_t i = 0; i < displayed_.size(); ++i) {
++      const auto pixel = BlendPageTint(from_[i], target_[i], amount);
++      displayed_[i] = pixel;
++      *bitmap.getAddr32(i % kMaterialWidth, i / kMaterialWidth) =
++          SkPreMultiplyColor(
++              SkColorSetARGB(pixel.a, pixel.r, pixel.g, pixel.b));
++    }
++    bitmap.setImmutable();
++    bitmap_ = bitmap;
++    Repaint();
++  }
++  void Repaint() {
++    browser_->SchedulePaint();
++    if (browser_->top_container()) {
++      browser_->top_container()->SchedulePaint();
++    }
++    if (browser_->ember_sidebar()) {
++      browser_->ember_sidebar()->SchedulePaint();
++    }
++    if (browser_->toolbar()) {
++      browser_->toolbar()->SchedulePaint();
++    }
++  }
++  raw_ptr<BrowserView> browser_;
++  std::vector<std::unique_ptr<Pane>> panes_;
++  Material from_;
++  Material target_;
++  Material displayed_;
++  SkBitmap bitmap_;
++  gfx::LinearAnimation animation_;
++  bool update_pending_ = false;
++  base::WeakPtrFactory<State> weak_factory_{this};
++};
++
++EmberPageTintController::EmberPageTintController(BrowserView* browser_view)
++    : state_(std::make_unique<State>(browser_view)) {}
++EmberPageTintController::~EmberPageTintController() = default;
++void EmberPageTintController::Update() {
++  state_->Update();
++}
++bool EmberPageTintController::Paint(gfx::Canvas* canvas) const {
++  return state_->Paint(canvas);
++}
++bool EmberPageTintController::ShouldTintUrl(const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return false;
++  }
++  // This pinned ungoogled baseline intentionally stubs IsGoogleDomainUrl to
++  // false. Use the real URL host and local public-suffix data for visual
++  // policy; never substring-match userinfo or a lookalike suffix such as
++  // google.com.evil.
++  const auto domain = net::registry_controlled_domains::GetDomainAndRegistry(
++      url, net::registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES);
++  const bool google =
++      domain.starts_with("google.") &&
++      net::registry_controlled_domains::GetRegistryLength(
++          url, net::registry_controlled_domains::EXCLUDE_UNKNOWN_REGISTRIES,
++          net::registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES) > 0;
++  return !google;
++}
++
++}  // namespace ember
+diff --git a/chrome/browser/ui/views/ember/ember_page_tint_controller.h b/chrome/browser/ui/views/ember/ember_page_tint_controller.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/ember/ember_page_tint_controller.h
+@@ -0,0 +1,40 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_CONTROLLER_H_
++#define CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_CONTROLLER_H_
++
++#include <memory>
++
++class BrowserView;
++class GURL;
++namespace gfx {
++class Canvas;
++}
++
++namespace ember {
++
++// BrowserView-owned, renderer-only spatial colour field. No interactive View,
++// browser-compositor capture, website modification, disk cache or network work.
++class EmberPageTintController {
++ public:
++  explicit EmberPageTintController(BrowserView* browser_view);
++  ~EmberPageTintController();
++  EmberPageTintController(const EmberPageTintController&) = delete;
++  EmberPageTintController& operator=(const EmberPageTintController&) = delete;
++
++  void Update();
++  // Canvas is already in the BrowserView coordinate system and clipped by the
++  // existing shell owner. False asks it to paint the exact legacy grey.
++  bool Paint(gfx::Canvas* canvas) const;
++  static bool ShouldTintUrl(const GURL& url);
++
++ private:
++  class State;
++  std::unique_ptr<State> state_;
++};
++
++}  // namespace ember
++
++#endif  // CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_CONTROLLER_H_
+diff --git a/chrome/browser/ui/views/ember/ember_page_tint_math.h b/chrome/browser/ui/views/ember/ember_page_tint_math.h
+new file mode 100644
+--- /dev/null
++++ b/chrome/browser/ui/views/ember/ember_page_tint_math.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_MATH_H_
++#define CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_MATH_H_
++
++namespace ember {
++
++// A deliberately detail-free colour field, never a readable page snapshot.
++struct PageTintPixel {
++  int r = 20;
++  int g = 22;
++  int b = 25;
++  int a = 168;
++  bool operator==(const PageTintPixel&) const = default;
++};
++
++inline constexpr int kPageTintGrid = 48;
++
++constexpr PageTintPixel BlendPageTint(PageTintPixel from,
++                                      PageTintPixel to,
++                                      int amount) {
++  return {(from.r * (255 - amount) + to.r * amount + 127) / 255,
++          (from.g * (255 - amount) + to.g * amount + 127) / 255,
++          (from.b * (255 - amount) + to.b * amount + 127) / 255,
++          (from.a * (255 - amount) + to.a * amount + 127) / 255};
++}
++
++constexpr PageTintPixel PageTintFromColor(int r, int g, int b, int alpha) {
++  // Transparent/uncapturable renderer pixels are not a backdrop source.
++  if (alpha < 240) {
++    return {};
++  }
++  const int high = r > g ? (r > b ? r : b) : (g > b ? g : b);
++  const int low = r < g ? (r < b ? r : b) : (g < b ? g : b);
++  const int chroma = high - low;
++  if (chroma <= 12) {
++    return {};
++  }
++  PageTintPixel tint{(r - low) * 80 / chroma, (g - low) * 80 / chroma,
++                     (b - low) * 80 / chroma, 158};
++  // Bound luminance even over a white desktop: more desktop translucency must
++  // not turn the light native tab labels/icons into low-contrast text.
++  const int luminance = (54 * tint.r + 183 * tint.g + 19 * tint.b) / 256;
++  if (luminance > 8) {
++    tint.r = tint.r * 8 / luminance;
++    tint.g = tint.g * 8 / luminance;
++    tint.b = tint.b * 8 / luminance;
++  }
++  const int strength = chroma >= 84 ? 255 : (chroma - 12) * 255 / 72;
++  return BlendPageTint({}, tint, strength);
++}
++
++// Three small box passes diffuse nearby colour without losing its position.
++// Operates on fixed storage; no renderer data, allocation, or platform state.
++inline void BlurPageTint(PageTintPixel* pixels) {
++  PageTintPixel temporary[kPageTintGrid * kPageTintGrid];
++  for (int pass = 0; pass < 3; ++pass) {
++    for (int axis = 0; axis < 2; ++axis) {
++      for (int y = 0; y < kPageTintGrid; ++y) {
++        for (int x = 0; x < kPageTintGrid; ++x) {
++          PageTintPixel sum{0, 0, 0, 0};
++          for (int offset = -2; offset <= 2; ++offset) {
++            int sx = x + (axis == 0 ? offset : 0);
++            int sy = y + (axis == 1 ? offset : 0);
++            sx = sx < 0 ? 0 : (sx >= kPageTintGrid ? kPageTintGrid - 1 : sx);
++            sy = sy < 0 ? 0 : (sy >= kPageTintGrid ? kPageTintGrid - 1 : sy);
++            const auto& pixel = pixels[sy * kPageTintGrid + sx];
++            sum.r += pixel.r;
++            sum.g += pixel.g;
++            sum.b += pixel.b;
++            sum.a += pixel.a;
++          }
++          temporary[y * kPageTintGrid + x] = {(sum.r + 2) / 5, (sum.g + 2) / 5,
++                                              (sum.b + 2) / 5, (sum.a + 2) / 5};
++        }
++      }
++      for (int i = 0; i < kPageTintGrid * kPageTintGrid; ++i) {
++        pixels[i] = temporary[i];
++      }
++    }
++  }
++}
++
++}  // namespace ember
++
++#endif  // CHROME_BROWSER_UI_VIEWS_EMBER_EMBER_PAGE_TINT_MATH_H_
+diff --git a/chrome/browser/ui/views/ember/ember_utility_controller.cc b/chrome/browser/ui/views/ember/ember_utility_controller.cc
+--- a/chrome/browser/ui/views/ember/ember_utility_controller.cc
++++ b/chrome/browser/ui/views/ember/ember_utility_controller.cc
+@@ -24,6 +24,8 @@
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_button.h"
+ #include "chrome/browser/ui/views/extensions/extensions_menu_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/webui/chrome_web_contents_handler.h"
+ #include "chrome/common/chrome_isolated_world_ids.h"
+@@ -1647,6 +1649,26 @@
+   return false;
+ }
+ void EmberUtilityController::OnMouseEvent(ui::MouseEvent* event) {
++  if (event->type() == ui::EventType::kMousePressed &&
++      browser_view_->IsEmberSearchOpen() && GetWidget() &&
++      GetWidget()->GetNativeWindow()) {
++    // Observe the genuine Aura press before the renderer receives it. A page
++    // press need not change Views focus, so a FocusManager observer misses it.
++    auto* window = GetWidget()->GetNativeWindow();
++    gfx::Point point = event->root_location();
++    aura::Window::ConvertPointToTarget(window->GetRootWindow(), window, &point);
++    views::View::ConvertPointFromWidget(this, &point);
++    const gfx::Point screen = GetBoundsInScreen().origin() + point.OffsetFromOrigin();
++    if (!browser_view_->IsInEmberSearchAtScreenPoint(screen)) {
++      for (auto* container : browser_view_->GetContentsContainerViews()) {
++        if (container->contents_view()->IsDrawn() &&
++            container->contents_view()->GetBoundsInScreen().Contains(screen)) {
++          browser_view_->CloseEmberSearch(false);
++          break;  // Leave the original press unhandled for the page.
++        }
++      }
++    }
++  }
+   if (event->type() != ui::EventType::kMousePressed ||
+       active_ == Utility::kNone || active_ == Utility::kSnap)
+     return;
+@@ -1671,6 +1693,11 @@
+ }
+ void EmberUtilityController::OnKeyEvent(ui::KeyEvent* event) {
+   if (event->type() == ui::EventType::kKeyPressed &&
++      event->key_code() == ui::VKEY_ESCAPE && browser_view_->IsEmberSearchOpen()) {
++    browser_view_->HandleEmberSearchKey(event);
++    return;
++  }
++  if (event->type() == ui::EventType::kKeyPressed &&
+       event->key_code() == ui::VKEY_ESCAPE && active_ != Utility::kNone) {
+     Close();
+     event->SetHandled();
+diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/ember/ember_glass_view.h"
++#include "chrome/browser/ui/views/ember/ember_page_tint_controller.h"
+ #include "chrome/browser/ui/views/ember/ember_utility_controller.h"
+ #include "chrome/browser/ui/omnibox/omnibox_popup_view.h"
+ 
+@@ -1287,6 +1288,116 @@
+   return tab_host == favorite_host && tab_path == favorite_path;
+ }
+ 
++// Rows keep a stable bookmark position even when their exposure changes. This
++// avoids both deleting hidden Favorites and reflowing them over the footer.
++class EmberFavoriteRow final : public views::View {
++ public:
++  METADATA_HEADER(EmberFavoriteRow, views::View)
++
++ public:
++  EmberFavoriteRow()
++      : transition_(base::BindRepeating(&EmberFavoriteRow::Apply,
++                                        base::Unretained(this))) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetVisible(false);
++  }
++  void SetExposed(bool exposed) {
++    if (exposed == exposed_)
++      return;
++    exposed_ = exposed;
++    SetEnabled(exposed);
++    SetCanProcessEventsWithinSubtree(exposed);
++    if (exposed) {
++      SetVisible(true);
++      transition_.Open(gfx::RectF(GetLocalBounds()),
++                       gfx::PointF(width() / 2.f, height() + 8.f), 7.f);
++    } else {
++      transition_.Close(base::BindOnce([](base::WeakPtr<EmberFavoriteRow> row) {
++        if (row && !row->exposed_)
++          row->SetVisible(false);
++      }, weak_factory_.GetWeakPtr()));
++    }
++  }
++
++ private:
++  void OnBoundsChanged(const gfx::Rect& previous_bounds) override {
++    views::View::OnBoundsChanged(previous_bounds);
++    if (exposed_ && !size().IsEmpty() && size() != previous_bounds.size())
++      transition_.Open(gfx::RectF(GetLocalBounds()),
++                       gfx::PointF(width() / 2.f, height() + 8.f), 7.f);
++  }
++  void Apply(const ember::EmberGlassTransition::Frame& frame) {
++    if (width() <= 0 || height() <= 0)
++      return;
++    gfx::Transform transform;
++    transform.Translate(frame.bounds.x(), frame.bounds.y());
++    transform.Scale(frame.bounds.width() / width(), frame.bounds.height() / height());
++    layer()->SetTransform(transform);
++    layer()->SetOpacity(frame.opacity);
++  }
++  bool exposed_ = false;
++  ember::EmberGlassTransition transition_;
++  base::WeakPtrFactory<EmberFavoriteRow> weak_factory_{this};
++};
++
++BEGIN_METADATA(EmberFavoriteRow)
++END_METADATA
++
++class EmberFavoritesList final : public views::View {
++ public:
++  METADATA_HEADER(EmberFavoritesList, views::View)
++
++ public:
++  void Layout(PassKey) override {
++    int y = 0;
++    for (const auto& row : children()) {
++      row->SetBounds(0, y, width(), 36);
++      row->DeprecatedLayoutImmediately();
++      y += 42;
++    }
++  }
++};
++
++BEGIN_METADATA(EmberFavoritesList)
++END_METADATA
++
++class EmberFavoritesViewport final : public views::View {
++ public:
++  METADATA_HEADER(EmberFavoritesViewport, views::View)
++
++ public:
++  EmberFavoritesViewport() {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    layer()->SetMasksToBounds(true);
++  }
++  views::View* SetContents(std::unique_ptr<views::View> contents) {
++    contents_ = AddChildView(std::move(contents));
++    return contents_;
++  }
++  gfx::Size CalculatePreferredSize(const views::SizeBounds&) const override {
++    return gfx::Size(0, contents_ ? std::max(36, contents_->GetPreferredSize().height()) : 36);
++  }
++  gfx::Size GetMinimumSize() const override { return gfx::Size(); }
++  void Layout(PassKey) override {
++    if (!contents_)
++      return;
++    contents_->SetBounds(0, 0, width(), contents_->GetPreferredSize().height());
++    contents_->DeprecatedLayoutImmediately();
++    for (const auto& row : contents_->children()) {
++      static_cast<EmberFavoriteRow*>(row.get())->SetExposed(
++          row->y() >= 0 && row->bounds().bottom() <= height());
++    }
++  }
++
++ private:
++  raw_ptr<views::View> contents_ = nullptr;
++};
++
++BEGIN_METADATA(EmberFavoritesViewport)
++END_METADATA
++
+ class EmberFavoritesDropTargetController final : public TabDragTarget {
+  public:
+   using PreviewCallback = base::RepeatingCallback<void(std::optional<size_t>,
+@@ -1316,22 +1427,22 @@
+     const bool eligible = session.num_dragging_tabs() == 1 &&
+                           session.dragging_groups.empty() && contents &&
+                           contents->GetVisibleURL().SchemeIsHTTPOrHTTPS();
+-    const gfx::Rect bounds = grid_->GetBoundsInScreen();
++    gfx::Rect bounds = grid_->GetBoundsInScreen();
++    if (grid_->parent())
++      bounds.Intersect(grid_->parent()->GetBoundsInScreen());
+     if (!eligible || bounds.IsEmpty() || !bounds.Contains(point_in_screen)) {
+       SetTarget(std::nullopt, nullptr);
+       return nullptr;
+     }
+ 
+     const int columns = ember_favorites::GetColumns(prefs_);
+-    const int rows = ember_favorites::GetRows(prefs_);
+     const int x = std::clamp(point_in_screen.x() - bounds.x(), 0,
+                              std::max(0, bounds.width() - 1));
+     const int y = std::clamp(point_in_screen.y() - bounds.y(), 0,
+                              std::max(0, bounds.height() - 1));
+     const size_t column =
+         std::min(columns - 1, x * columns / std::max(1, bounds.width()));
+-    const size_t row =
+-        std::min(rows - 1, y * rows / std::max(1, bounds.height()));
++    const size_t row = y / (ember_favorites::kTileHeight + ember_favorites::kDefaultGap);
+     SetTarget(row * columns + column, contents);
+     return nullptr;
+   }
+@@ -1992,16 +2103,9 @@
+     ember_sidebar_copy_link_->SetAccessibleName(u"Copy current link");
+     ember_sidebar_copy_link_->SetTooltipText(u"Copy current link");
+ 
+-    auto favorite_scroll = std::make_unique<views::ScrollView>();
+-    favorite_scroll->SetHorizontalScrollBarMode(
+-        views::ScrollView::ScrollBarMode::kDisabled);
+-    favorite_scroll->SetDrawOverflowIndicator(false);
+-    favorite_scroll->ClipHeightTo(0, 320);
+-    // Clear ScrollView's configured background, including its viewport.
+-    // SetBackground(nullptr) alone is undone on attachment/theme changes.
+-    favorite_scroll->SetBackgroundColor(std::nullopt);
++    auto favorite_scroll = std::make_unique<EmberFavoritesViewport>();
+     ember_sidebar_favorites_ =
+-        favorite_scroll->SetContents(std::make_unique<views::View>());
++        favorite_scroll->SetContents(std::make_unique<EmberFavoritesList>());
+     auto* favorite_scroll_ptr =
+         ember_sidebar_->AddChildView(std::move(favorite_scroll));
+     // Favorites retain their original tile/favicon sizes; only their viewport
+@@ -2012,9 +2116,7 @@
+                                           kEmberSidebarFavoritesElementId);
+     ember_sidebar_favorites_->SetPreferredSize(gfx::Size(
+         0, ember_favorites::GetGridHeight(ember_favorites::kDefaultRows)));
+-    ember_sidebar_favorites_->SetLayoutManager(
+-        std::make_unique<views::BoxLayout>(
+-            views::BoxLayout::Orientation::kVertical, gfx::Insets(), 10));
++
+     ember_favorites_drop_target_ =
+         std::make_unique<EmberFavoritesDropTargetController>(
+             ember_sidebar_favorites_, GetProfile()->GetPrefs(),
+@@ -2273,6 +2375,8 @@
+ }
+ 
+ BrowserView::~BrowserView() {
++  // Stop renderer streams and animation before any native/child teardown.
++  ember_page_tint_.reset();
+   if (ember_utilities_) {
+     RemoveChildViewT(ember_utilities_.get());
+     ember_utilities_ = nullptr;
+@@ -4113,6 +4217,8 @@
+ void BrowserView::OnWidgetVisibilityChanged(views::Widget* widget,
+                                             bool visible) {
+   UpdateLoadingAnimations(visible);
++  if (ember_page_tint_)
++    ember_page_tint_->Update();
+ }
+ 
+ std::optional<bool> BrowserView::GetWebApiWindowResizable() const {
+@@ -4647,6 +4753,11 @@
+   return IsEmberSearchOpen() && ember_search_panel_->Contains(view);
+ }
+ 
++bool BrowserView::IsInEmberSearchAtScreenPoint(const gfx::Point& point) const {
++  return IsEmberSearchOpen() && ember_search_panel_ &&
++         ember_search_panel_->GetBoundsInScreen().Contains(point);
++}
++
+ void BrowserView::SetEmberSearchResults(views::View* results) {
+   if (ember_search_results_ != results) {
+     if (ember_search_results_) {
+@@ -5044,13 +5155,11 @@
+   std::vector<std::u16string> favorite_titles;
+   const int columns =
+       ember_favorites::GetColumns(browser_->profile()->GetPrefs());
+-  const int rows = ember_favorites::GetRows(browser_->profile()->GetPrefs());
+-  const size_t visible_capacity = static_cast<size_t>(columns * rows);
++  // Legacy row preferences no longer cap storage or visible capacity.
++  const int rows = std::max(1, static_cast<int>(
++      ember_favorites::GetNodes(ember_bookmark_model_).size()) + 1);
+   if (folder && ember_bookmark_model_) {
+     favorite_nodes = ember_favorites::GetNodes(ember_bookmark_model_);
+-    if (favorite_nodes.size() > visible_capacity) {
+-      favorite_nodes.resize(visible_capacity);
+-    }
+     for (const bookmarks::BookmarkNode* child : favorite_nodes) {
+       std::u16string title = child->GetTitle();
+       if (title.empty()) {
+@@ -5086,11 +5195,7 @@
+   if (show_preview) {
+     const size_t index =
+         std::min(*ember_favorite_preview_index_, favorite_nodes.size());
+-    if (favorite_nodes.size() < visible_capacity) {
+-      favorite_nodes.insert(favorite_nodes.begin() + index, nullptr);
+-    } else if (index < favorite_nodes.size()) {
+-      favorite_nodes[index] = nullptr;
+-    }
++    favorite_nodes.insert(favorite_nodes.begin() + index, nullptr);
+   }
+ 
+   ember_favorites_columns_ = columns;
+@@ -5105,8 +5210,7 @@
+   const int tile_height = 36;
+   ember_sidebar_favorites_->SetPreferredSize(
+       gfx::Size(0, rows * tile_height + std::max(0, rows - 1) * gap));
+-  ember_sidebar_favorites_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+-      views::BoxLayout::Orientation::kVertical, gfx::Insets(), gap));
++  // The manual list keeps hidden rows at their original reading-order positions.
+   views::View* row = nullptr;
+   views::BoxLayout* row_layout = nullptr;
+   for (size_t index = 0; index < favorite_nodes.size(); ++index) {
+@@ -5114,7 +5218,7 @@
+     const bool is_preview = show_preview && !child;
+     if (index % columns == 0) {
+       row = ember_sidebar_favorites_->AddChildView(
+-          std::make_unique<views::View>());
++          std::make_unique<EmberFavoriteRow>());
+       row->SetPreferredSize(gfx::Size(0, tile_height));
+       row_layout = row->SetLayoutManager(std::make_unique<views::BoxLayout>(
+           views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), gap));
+@@ -5356,15 +5460,8 @@
+   if (title.empty()) {
+     title = base::UTF8ToUTF16(EmberFavoriteHost(url));
+   }
+-  const size_t capacity = static_cast<size_t>(
+-      ember_favorites::GetColumns(browser_->profile()->GetPrefs()) *
+-      ember_favorites::GetRows(browser_->profile()->GetPrefs()));
+-  const auto existing = ember_favorites::GetNodes(ember_bookmark_model_);
+-  if (existing.size() >= capacity && index < existing.size()) {
+-    // Match Electron's full-grid drop: replace the hovered Favorite, while
+-    // changing grid dimensions alone never removes hidden saved entries.
+-    ember_favorites::Remove(ember_bookmark_model_, existing[index]->id());
+-  }
++  // A full/short viewport never replaces a saved Favorite. Insert and keep
++  // the lower bookmarks for when more vertical space becomes available.
+   ember_favorites::Add(ember_bookmark_model_, url, title, index);
+ }
+ 
+@@ -7216,6 +7313,8 @@
+ 
+   LayoutSuperclass<views::View>(this);
+   LayoutEmberSearch();
++  if (ember_page_tint_)
++    ember_page_tint_->Update();
+   if (ember_utilities_)
+     ember_utilities_->Relayout();
+   if (ember_selection_popup_) {
+@@ -8473,6 +8572,9 @@
+     view->SetBackgroundVisible(!translucent);
+   }
+   multi_contents_view_->UpdateEmberBackdrop();
++  if (!ember_page_tint_)
++    ember_page_tint_ = std::make_unique<ember::EmberPageTintController>(this);
++  ember_page_tint_->Update();
+ 
+   // DWM owns the real blurred backdrop beneath chrome in every normal window.
+   // Each website/opaque NTP retains its existing viewport backing above it.
+@@ -8519,6 +8621,10 @@
+ }
+ #endif
+ 
++bool BrowserView::PaintEmberPageTint(gfx::Canvas* canvas) const {
++  return ember_page_tint_ && ember_page_tint_->Paint(canvas);
++}
++
+ void BrowserView::FrameColorsChanged() {
+   if (web_app_window_title_) {
+     SkColor frame_color =
+diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -121,6 +121,7 @@
+ 
+ namespace ember {
+ class EmberGlassOverlayController;
++class EmberPageTintController;
+ class EmberUtilityController;
+ class EmberUploadRequest;
+ class EmberSelectionPopup;
+@@ -314,6 +315,10 @@
+ 
+   // Container for the web contents.
+   views::View* contents_container() { return contents_container_; }
++
++  views::View* ember_favorites() const { return ember_sidebar_favorites_; }
++  bool PaintEmberPageTint(gfx::Canvas* canvas) const;
++  bool IsInEmberSearchAtScreenPoint(const gfx::Point& point) const;
+ 
+   void ShowEmberContextMenu(
+       ui::MenuModel* model,
+@@ -1393,6 +1398,7 @@
+   // Handled by ContentsLayoutManager.
+   raw_ptr<views::View> contents_container_ = nullptr;
+   raw_ptr<ember::EmberGlassOverlayController> ember_glass_overlay_ = nullptr;
++  std::unique_ptr<ember::EmberPageTintController> ember_page_tint_;
+   std::unique_ptr<ember::EmberUploadRequest> ember_upload_request_;
+   std::unique_ptr<ember::EmberSelectionPopup> ember_selection_popup_;
+   bool ember_upload_scrim_visible_ = false;
+diff --git a/chrome/browser/ui/views/frame/browser_view_browsertest.cc b/chrome/browser/ui/views/frame/browser_view_browsertest.cc
+--- a/chrome/browser/ui/views/frame/browser_view_browsertest.cc
++++ b/chrome/browser/ui/views/frame/browser_view_browsertest.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/ember_page_state.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "components/bookmarks/test/bookmark_test_helpers.h"
+ #include "content/public/test/test_navigation_observer.h"
+ #include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_contents_view.h"
+@@ -26,6 +28,8 @@
+ #include "ui/gfx/animation/animation.h"
+ #include "chrome/browser/ui/views/ember/ember_glass_transition.h"
+ #include "chrome/browser/ui/views/ember/ember_glass_view.h"
++#include "chrome/browser/ui/views/ember/ember_page_tint_controller.h"
++#include "chrome/browser/ui/views/ember/ember_page_tint_math.h"
+ #include "chrome/browser/ui/views/ember/ember_utility_controller.h"
+ #include "ui/gfx/image/image_skia_rep.h"
+ #include "chrome/browser/ui/views/ember/ember_utility_button.h"
+@@ -635,6 +639,71 @@
+       .colors().EqualsValueForTesting(SkColorSetRGB(235, 237, 240)));
+ }
+ 
++IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberPageTintNeutralAndSpatialPolicy) {
++  using ember::EmberPageTintController;
++  using ember::PageTintFromColor;
++  using ember::PageTintPixel;
++  EXPECT_FALSE(EmberPageTintController::ShouldTintUrl(GURL("chrome://newtab/")));
++  EXPECT_FALSE(EmberPageTintController::ShouldTintUrl(GURL("chrome://settings/")));
++  EXPECT_FALSE(EmberPageTintController::ShouldTintUrl(GURL("https://www.google.co.uk/search?q=blue")));
++  EXPECT_FALSE(EmberPageTintController::ShouldTintUrl(GURL("https://accounts.google.com/")));
++  EXPECT_FALSE(EmberPageTintController::ShouldTintUrl(GURL("chrome-extension://abc/page.html")));
++  EXPECT_TRUE(EmberPageTintController::ShouldTintUrl(GURL("https://www.youtube.com/watch?v=test")));
++  EXPECT_TRUE(EmberPageTintController::ShouldTintUrl(GURL("https://google.com.example.test/")));
++  EXPECT_EQ(PageTintPixel(), PageTintFromColor(255, 255, 255, 255));
++  EXPECT_EQ(PageTintPixel(), PageTintFromColor(0, 0, 0, 255));
++  EXPECT_EQ(PageTintPixel(), PageTintFromColor(0, 0, 255, 0));
++  auto blue = PageTintFromColor(0, 0, 255, 255);
++  EXPECT_LT(blue.a, 168);
++  EXPECT_GT(blue.b, blue.r);
++  ember::PageTintPixel field[ember::kPageTintGrid * ember::kPageTintGrid];
++  for (int y = 17; y < 31; ++y)
++    for (int x = 0; x < 13; ++x)
++      field[y * ember::kPageTintGrid + x] = blue;
++  ember::BlurPageTint(field);
++  EXPECT_GT(field[24 * ember::kPageTintGrid + 1].b,
++            field[24 * ember::kPageTintGrid + 1].r);
++  EXPECT_EQ(PageTintPixel(), field[24 * ember::kPageTintGrid + 47]);
++}
++
++#if BUILDFLAG(IS_WIN)
++IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberPageTintFollowsDamageAndClearsOnNewTab) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
++      embedded_test_server()->GetURL("/title1.html")));
++  auto* contents = browser_view()->GetActiveWebContents();
++  ASSERT_TRUE(content::ExecJs(contents,
++      "document.body.style.cssText='margin:0;min-height:100vh;"
++      "background:linear-gradient(to right,blue 0%,blue 49%,red 51%,red 100%)'"));
++  browser_view()->DeprecatedLayoutImmediately();
++  const auto viewport = contents->GetPrimaryMainFrame()->GetView()->GetViewBounds();
++  const auto origin = browser_view()->GetBoundsInScreen().origin();
++  const int left = viewport.x() - origin.x() + viewport.width() / 4;
++  const int right = viewport.x() - origin.x() + viewport.width() * 3 / 4;
++  base::test::ScopedRunLoopTimeout timeout(FROM_HERE, base::Seconds(10));
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    gfx::Canvas canvas(browser_view()->size(), 1.f, false);
++    if (!browser_view()->PaintEmberPageTint(&canvas)) return false;
++    const auto bitmap = canvas.GetBitmap();
++    const auto a = bitmap.getColor(left, 1);
++    const auto b = bitmap.getColor(right, 1);
++    return SkColorGetB(a) > SkColorGetR(a) + 10 &&
++           SkColorGetR(b) > SkColorGetB(b) + 10;
++  }));
++  // A changing renderer must update the material without polling/reloading.
++  ASSERT_TRUE(content::ExecJs(contents, "document.body.style.background='lime'"));
++  ASSERT_TRUE(base::test::RunUntil([&] {
++    gfx::Canvas canvas(browser_view()->size(), 1.f, false);
++    if (!browser_view()->PaintEmberPageTint(&canvas)) return false;
++    const auto color = canvas.GetBitmap().getColor(left, 1);
++    return SkColorGetG(color) > SkColorGetB(color) + 5;
++  }));
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(), GURL("chrome://newtab/")));
++  gfx::Canvas canvas(browser_view()->size(), 1.f, false);
++  EXPECT_FALSE(browser_view()->PaintEmberPageTint(&canvas));
++}
++#endif
++
+ IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberShellCornersHaveOneTranslucentTint) {
+   auto* surface = browser_view()->AddChildView(std::make_unique<views::View>());
+   surface->SetBounds(0, 0, 80, 80);
+@@ -984,6 +1053,74 @@
+   EXPECT_EQ("frosted-landscape",
+             prefs->GetString(prefs::kEmberNewTabWallpaper));
+ }
++
++IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberFavoritesUseAvailableHeightWithoutDeleting) {
++  gfx::Animation::SetPrefersReducedMotionForTesting(true);
++  auto* model = BookmarkModelFactory::GetForBrowserContext(browser()->profile());
++  bookmarks::test::WaitForBookmarkModelToLoad(model);
++  for (int i = 0; i < 18; ++i)
++    ember_favorites::Add(model, GURL("https://favorite" + base::NumberToString(i) + ".test/"),
++                         u"Favorite", 1000);
++  const auto nodes = ember_favorites::GetNodes(model);
++  auto* favorites = browser_view()->ember_favorites();
++  ASSERT_EQ(nodes.size(), favorites->children().size());
++  auto* viewport = favorites->parent();
++  auto* footer = browser_view()->ember_utilities()->footer_for_testing();
++  const auto visible_count = [&] {
++    size_t count = 0;
++    for (const auto& row : favorites->children()) {
++      if (row->GetVisible()) {
++        ++count;
++        EXPECT_LE(row->bounds().bottom(), viewport->height());
++      }
++    }
++    return count;
++  };
++  browser_view()->GetWidget()->SetSize(gfx::Size(900, 1200));
++  browser_view()->GetWidget()->GetRootView()->DeprecatedLayoutImmediately();
++  const auto tall = visible_count();
++  EXPECT_GT(tall, 7u);
++  browser_view()->GetWidget()->SetSize(gfx::Size(900, 450));
++  browser_view()->GetWidget()->GetRootView()->DeprecatedLayoutImmediately();
++  EXPECT_LT(visible_count(), tall);
++  EXPECT_LE(viewport->GetBoundsInScreen().bottom(), footer->GetBoundsInScreen().y());
++  EXPECT_EQ(nodes, ember_favorites::GetNodes(model));
++  browser_view()->GetWidget()->SetSize(gfx::Size(900, 1200));
++  browser_view()->GetWidget()->GetRootView()->DeprecatedLayoutImmediately();
++  EXPECT_EQ(tall, visible_count());
++  EXPECT_EQ(nodes, ember_favorites::GetNodes(model));
++  gfx::Animation::SetPrefersReducedMotionForTesting(false);
++}
++
++#if BUILDFLAG(IS_WIN)
++IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberPagePressDismissesSearchWithoutEatingInput) {
++  ASSERT_TRUE(embedded_test_server()->Start());
++  ASSERT_TRUE(ui_test_utils::NavigateToURL(browser(),
++      embedded_test_server()->GetURL("/title1.html")));
++  ASSERT_TRUE(content::ExecJs(active_web_contents(),
++      "window.pagePresses=0;document.addEventListener('mousedown',()=>++window.pagePresses)"));
++  browser_view()->ShowEmberSearch();
++  auto* native = browser_view()->GetWidget()->GetNativeWindow();
++  auto* dispatcher = native->GetHost()->dispatcher();
++  auto point = contents_web_view()->GetBoundsInScreen().bottom_right();
++  point.Offset(-30, -30);
++  views::View::ConvertPointFromScreen(browser_view()->GetWidget()->GetRootView(), &point);
++  aura::Window::ConvertPointToTarget(native, native->GetRootWindow(), &point);
++  ui::MouseEvent press(ui::EventType::kMousePressed, point, point,
++      base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON, ui::EF_LEFT_MOUSE_BUTTON);
++  dispatcher->OnEventFromSource(&press);
++  ui::MouseEvent release(ui::EventType::kMouseReleased, point, point,
++      base::TimeTicks::Now(), ui::EF_NONE, ui::EF_LEFT_MOUSE_BUTTON);
++  dispatcher->OnEventFromSource(&release);
++  EXPECT_FALSE(browser_view()->IsEmberSearchOpen());
++  EXPECT_EQ(1, content::EvalJs(active_web_contents(), "window.pagePresses"));
++  browser_view()->ShowEmberSearch();
++  ui::KeyEvent escape(ui::EventType::kKeyPressed, ui::VKEY_ESCAPE, ui::EF_NONE);
++  dispatcher->OnEventFromSource(&escape);
++  EXPECT_TRUE(escape.handled());
++  EXPECT_FALSE(browser_view()->IsEmberSearchOpen());
++}
++#endif
+ 
+ IN_PROC_BROWSER_TEST_F(BrowserViewTest, EmberRailKeepsOneColumnInBothWidths) {
+   auto* prefs = browser()->profile()->GetPrefs();
+@@ -1233,25 +1370,18 @@
+ 
+ IN_PROC_BROWSER_TEST_F(BrowserViewTest,
+                        EmberFavoritesViewportStaysTransparent) {
+-  auto* sidebar =
+-      browser_view()->ember_utilities()->footer_for_testing()->parent();
+-  views::ScrollView* scroll = nullptr;
+-  for (const auto& child : sidebar->children())
+-    if (auto* candidate = views::AsViewClass<views::ScrollView>(child))
+-      scroll = candidate;
+-  ASSERT_TRUE(scroll);
++  auto* favorites = browser_view()->ember_favorites();
++  auto* viewport = favorites->parent();
++  ASSERT_TRUE(viewport->layer());
+   for (const bool wide : {false, true}) {
+-    browser()->profile()->GetPrefs()->SetBoolean(prefs::kEmberSidebarWide,
+-                                                 wide);
++    browser()->profile()->GetPrefs()->SetBoolean(prefs::kEmberSidebarWide, wide);
+     browser_view()->GetWidget()->SetSize(gfx::Size(640, 360));
+     browser_view()->GetWidget()->GetRootView()->DeprecatedLayoutImmediately();
+-    scroll->OnThemeChanged();
+-    EXPECT_FALSE(scroll->GetBackgroundColor().has_value());
+-    EXPECT_EQ(nullptr, scroll->background());
+-    ASSERT_TRUE(scroll->contents());
+-    EXPECT_EQ(nullptr, scroll->contents()->parent()->background());
+-    if (scroll->contents()->layer())
+-      EXPECT_FALSE(scroll->contents()->layer()->fills_bounds_opaquely());
++    browser_view()->GetWidget()->ThemeChanged();
++    EXPECT_EQ(nullptr, viewport->background());
++    EXPECT_EQ(nullptr, favorites->background());
++    EXPECT_FALSE(viewport->layer()->fills_bounds_opaquely());
++    EXPECT_TRUE(viewport->layer()->GetMasksToBounds());
+   }
+ }
+ 
+diff --git a/chrome/browser/ui/views/frame/themed_background.cc b/chrome/browser/ui/views/frame/themed_background.cc
+--- a/chrome/browser/ui/views/frame/themed_background.cc
++++ b/chrome/browser/ui/views/frame/themed_background.cc
+@@ -45,6 +45,9 @@
+   views::View::ConvertPointToTarget(view, browser_view, &origin);
+   canvas->Translate(gfx::Vector2d(-origin.x(), -origin.y()));
+   const gfx::Rect bounds = browser_view->GetLocalBounds();
++
++  if (browser_view->PaintEmberPageTint(canvas))
++    return;
+ 
+   // One neutral heavy tint over DWM's live desktop blur. No fixed wallpaper
+   // colours or per-component gradient; all shell owners use this exact paint.

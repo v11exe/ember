@@ -11,6 +11,7 @@
     "chromium:verify-patches": "node chromium/tools/port.js verify-patches",
     "chromium:build": "node chromium/tools/port.js build",
     "chromium:package": "node chromium/tools/port.js package",
+    "chromium:release": "node chromium/tools/release.js",
     "chromium:run": "node chromium/tools/port.js run",
     "chromium:capture": "node chromium/tools/capture-native.js",
     "chromium:crashes": "node chromium/tools/crash-diagnostics.js",

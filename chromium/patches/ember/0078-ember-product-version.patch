@@ -1,0 +1,141 @@
+diff --git a/chrome/browser/resources/settings/about_page/about_page.html.ts b/chrome/browser/resources/settings/about_page/about_page.html.ts
+--- a/chrome/browser/resources/settings/about_page/about_page.html.ts
++++ b/chrome/browser/resources/settings/about_page/about_page.html.ts
+@@ -54,6 +54,9 @@
+           $i18n{learnMore}
+         </a>
+       </span>
++</if>
++<if expr="is_win and not _google_chrome">
++      <div>Ember $i18n{aboutEmberVersion}</div>
+ </if>
+       <div class="secondary">$i18n{aboutBrowserVersion}</div>
+     </div>
+diff --git a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+--- a/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
++++ b/chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc
+@@ -182,6 +182,10 @@
+ #include "device/vr/public/cpp/features.h"
+ #endif
+ 
++#if BUILDFLAG(IS_WIN) && !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++#include "chrome/browser/upgrade_detector/ember_update_config.h"
++#endif
++
+ namespace settings {
+ namespace {
+ 
+@@ -343,6 +347,9 @@
+ 
+   std::u16string browser_version = VersionUI::GetAnnotatedVersionStringForUi();
+ 
++#if BUILDFLAG(IS_WIN) && !BUILDFLAG(GOOGLE_CHROME_BRANDING)
++  html_source->AddString("aboutEmberVersion", ember::kEmberVersion);
++#endif
+   html_source->AddString("aboutBrowserVersion", browser_version);
+   html_source->AddString(
+       "aboutProductCopyright",
+diff --git a/chrome/browser/upgrade_detector/BUILD.gn b/chrome/browser/upgrade_detector/BUILD.gn
+--- a/chrome/browser/upgrade_detector/BUILD.gn
++++ b/chrome/browser/upgrade_detector/BUILD.gn
+@@ -53,7 +53,10 @@
+   if (is_win) {
+     sources += [ "registry_monitor.h" ]
+     if (!is_chrome_branded) {
+-      sources += [ "ember_update_service.h" ]
++      sources += [
++        "ember_update_config.h",
++        "ember_update_service.h",
++      ]
+     }
+   }
+ 
+@@ -125,10 +128,7 @@
+       "registry_monitor.cc",
+     ]
+     if (!is_chrome_branded) {
+-      sources += [
+-        "ember_update_config.h",
+-        "ember_update_service.cc",
+-      ]
++      sources += [ "ember_update_service.cc" ]
+       deps += [
+         "//chrome/browser/net",
+         "//chrome/installer/util:with_no_strings",
+diff --git a/chrome/browser/upgrade_detector/ember_update_config.h b/chrome/browser/upgrade_detector/ember_update_config.h
+--- a/chrome/browser/upgrade_detector/ember_update_config.h
++++ b/chrome/browser/upgrade_detector/ember_update_config.h
+@@ -7,6 +7,9 @@
+ 
+ namespace ember {
+ 
++// Product release number. Windows servicing uses chrome/VERSION separately.
++inline constexpr char kEmberVersion[] = "1.0.1";
++
+ inline constexpr char kUpdateRepository[] = "https://github.com/v11exe/ember";
+ inline constexpr char kUpdatePublicKeyHex[] =
+     "a83883ee87faa4fbd7a73d53d8069ced119aba1c54804c7d646ca3aab389cc05";
+diff --git a/chrome/browser/upgrade_detector/ember_update_service.cc b/chrome/browser/upgrade_detector/ember_update_service.cc
+--- a/chrome/browser/upgrade_detector/ember_update_service.cc
++++ b/chrome/browser/upgrade_detector/ember_update_service.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/upgrade_detector/ember_update_service.h"
+ 
++#include <algorithm>
+ #include <utility>
+ #include <vector>
+ 
+@@ -229,7 +230,7 @@
+       *bytes <= 0 || *bytes > kInstallerLimit) {
+     return std::nullopt;
+   }
+-  Release release{base::Version(*version), {}, *bytes};
++  Release release{base::Version(*version), {}, *bytes, {}};
+   if (!release.version.IsValid() || release.version.components().size() != 4 ||
+       release.version.GetString() != *version ||
+       !base::HexStringToSpan(*hash, release.hash)) {
+@@ -240,6 +241,15 @@
+       return std::nullopt;
+     }
+   }
++  if (const auto* display = fields->FindString("emberVersion")) {
++    const base::Version parsed(*display);
++    if (parsed.IsValid() && parsed.components().size() == 3 &&
++        parsed.GetString() == *display &&
++        std::ranges::all_of(parsed.components(),
++                            [](uint32_t part) { return part <= 65535; })) {
++      release.display_version = *display;
++    }
++  }
+   return release;
+ }
+ 
+@@ -259,9 +269,13 @@
+     Publish(Status::kCurrent, u"Ember is up to date.");
+     return;
+   }
+-  Publish(Status::kAvailable,
+-          u"Ember " + base::ASCIIToUTF16(release_->version.GetString()) +
+-              u" is available.");
++  if (release_->display_version.empty()) {
++    Publish(Status::kAvailable, u"An Ember update is available.");
++  } else {
++    Publish(Status::kAvailable,
++            u"Ember " + base::ASCIIToUTF16(release_->display_version) +
++                u" is available.");
++  }
+ }
+ 
+ void UpdateService::Install() {
+diff --git a/chrome/browser/upgrade_detector/ember_update_service.h b/chrome/browser/upgrade_detector/ember_update_service.h
+--- a/chrome/browser/upgrade_detector/ember_update_service.h
++++ b/chrome/browser/upgrade_detector/ember_update_service.h
+@@ -60,6 +60,7 @@
+     base::Version version;
+     std::array<uint8_t, 32> hash;
+     int64_t bytes;
++    std::string display_version;
+   };
+   struct InstallState {
+     bool supported;

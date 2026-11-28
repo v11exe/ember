@@ -36,6 +36,52 @@ npm test
 
 See [chromium/README.md](chromium/README.md) for the patch/resource layout and [AGENTS.md](AGENTS.md) for development rules. [ROADMAP.md](ROADMAP.md) holds numbered feature specifications. Third-party material is credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
+## Publish an Ember update
+
+Install an updater-enabled Ember build once per person. For subsequent
+releases, Ember checks the public GitHub release feed about 30 seconds after
+startup and every six hours while running. **Settings → About Ember** can
+check immediately. **Install update** downloads the release and verifies its
+signed metadata and installer SHA-256. It runs the native per-user installer
+over the existing installation, then offers **Relaunch** using Ember's normal
+restart flow. The existing profile remains in place. Portable and system-wide
+installs use their normal manual upgrade process.
+
+The first updater-enabled build ships as **Ember 1.0.0**, with Windows build
+`151.0.7922.174`. It uses the pinned Chromium `151.0.7922.173` source. The
+already-built 1.0.0 installer can be published with that release title. Run
+only the final command below to stage or confirm those existing assets.
+Starting with the next build, About Ember displays the public version above
+the technical build for troubleshooting.
+
+For each subsequent release the bump command increments both numbers.
+Use `--bump 1.1.0` in place of `--bump` to choose a specific higher Ember
+version. With the prepared source current and the build stopped, run the
+following from the Ember repository for the next release.
+
+```powershell
+npm run chromium:release -- --bump --work-root C:/src/ember-chromium
+npm run chromium:prepare -- --work-root C:/src/ember-chromium
+npm run chromium:build -- --work-root C:/src/ember-chromium --jobs 6 --resume
+npm run chromium:package -- --work-root C:/src/ember-chromium
+npm run chromium:release -- --work-root C:/src/ember-chromium
+```
+
+The last command prints the public release title (for example, **Ember 1.0.1**)
+and the technical tag (for example, `ember-windows-151.0.7922.175`). It stages
+`ember-installer-x64.exe` and `ember-update.json` under the work root's
+`releases` directory. Use the printed title and exact tag on your draft
+GitHub Release, attach both files and publish it as
+**Latest**. Keep a published tag's assets immutable. Ember checks only
+the latest stable release, so its two assets must be uploaded before
+publication. [GitHub release asset links](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases)
+
+The signing key is on the release PC at
+`%LOCALAPPDATA%\v11exe\Ember Release Signing\ed25519.pem`. Keep a private backup.
+The browser embeds only its public key. The staging command verifies the
+key pair and the exact locally built installer before signing. GitHub receives
+the signed manifest and the installer.
+
 ## Crash recovery and diagnostics
 
 Patch 0072 automatically invokes Chromium's native session recovery after an unclean exit on Windows, without the Restore pages popup. The normal On startup setting still controls clean launches. Recovery restores the saved session; private windows do not recover. Linking and runtime acceptance are tracked in the native status record.
